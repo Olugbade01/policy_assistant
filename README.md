@@ -9,17 +9,31 @@ The service follows `API_CONTRACT.md`: `GET /health` and `POST /ask`.
 
 ## Setup
 
-Requires Python 3.10+ (tested on 3.12) and a free Groq API key from <https://console.groq.com/keys>.
+Requires a free Groq API key from <https://console.groq.com/keys>. The project is managed with
+[uv](https://docs.astral.sh/uv/): dependencies are in `pyproject.toml`, exact versions are locked in
+`uv.lock`, and Python 3.12 is pinned in `.python-version`.
 
 ```bash
 git clone https://github.com/Olugbade01/policy_assistant.git
 cd policy_assistant
+uv sync                            # creates .venv with Python 3.12 and the locked dependencies
+cp .env.example .env               # then edit .env and set GROQ_API_KEY
+uv run python -m app.main          # listens on port 8000 (override with PORT=...)
+```
+
+<details>
+<summary>Without uv (plain pip, Python 3.12+)</summary>
+
+`requirements.txt` is exported from `uv.lock`, so it pins the same versions.
+
+```bash
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env               # then edit .env and set GROQ_API_KEY
-python -m app.main                 # listens on port 8000 (override with PORT=...)
+python -m app.main
 ```
+</details>
 
 The first start downloads the embedding model (about 70 MB) and builds the index, which
 takes roughly 10–30 seconds. The service is ready when `GET /health` returns `{"status": "ok"}`.
@@ -49,7 +63,7 @@ curl -s -X POST localhost:8000/ask -H 'Content-Type: application/json' \
 With the service running in another terminal:
 
 ```bash
-python -m eval.run_eval            # writes results.csv and eval/raw_responses.json
+uv run python -m eval.run_eval     # writes results.csv and eval/raw_responses.json
 ```
 
 The script waits 3 seconds between questions (`--delay`) to stay within Groq's free-tier rate limit.
@@ -160,6 +174,8 @@ eval/
 policies/        the 10 policy documents
 data/test_questions.csv
 results.csv      evaluation results
+pyproject.toml   dependencies (uv); uv.lock pins exact versions; .python-version pins 3.12
+requirements.txt exported from uv.lock for pip users
 ```
 
 ## Results
