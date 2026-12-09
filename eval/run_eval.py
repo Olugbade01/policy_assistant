@@ -14,6 +14,8 @@ import re
 import sys
 from pathlib import Path
 
+import time
+
 import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,12 +27,13 @@ FIELDS = ["id", "question", "answered", "answer", "citations", "outcome", "notes
 
 def contract_normalize(text: str) -> str:
     """The grader's rule: ignore Markdown symbols (**, #, -) and extra spaces."""
-    text = re.sub(r"[*#\-]", " ", text)
+    text = re.sub(r"[*#\-]", "", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
 def fact_present(fact: str, answer: str) -> bool:
-    haystack = answer.replace(",", "").lower()
+    haystack = re.sub(r"[\u00a0\u202f\u2009]", " ", answer).replace("\u2011", "-")
+    haystack = haystack.replace(",", "").lower()
     return any(alt.replace(",", "").lower() in haystack for alt in fact.split("|"))
 
 
@@ -75,6 +78,8 @@ def main() -> int:
     ap.add_argument("--url", default="http://localhost:8000")
     ap.add_argument("--out", default=str(ROOT / "results.csv"))
     ap.add_argument("--raw", default=str(ROOT / "eval" / "raw_responses.json"))
+    ap.add_argument("--delay", type=float, default=3.0,
+                    help="seconds between questions (Groq free-tier rate limits)")
     args = ap.parse_args()
 
     expected = json.loads(EXPECTED.read_text(encoding="utf-8"))
@@ -85,7 +90,9 @@ def main() -> int:
     rows, raw = [], []
     with httpx.Client(base_url=args.url, timeout=60) as client:
         client.get("/health").raise_for_status()
-        for q in questions:
+        for i, q in enumerate(questions):
+            if i:
+                time.sleep(args.delay)
             r = client.post("/ask", json={"question": q["question"]})
             if r.status_code != 200:
                 resp = {"answered": False, "answer": "", "citations": []}
@@ -99,7 +106,8 @@ def main() -> int:
                 "question": q["question"],
                 "answered": str(resp.get("answered", False)).lower(),
                 "answer": resp.get("answer", ""),
-                "citations": ";".join(f"{c['doc_id']}#{c['section']}" for c in resp.get("citations", [])),
+                "citations": ";".join(dict.fromkeys(
+                    f"{c['doc_id']}#{c['section']}" for c in resp.get("citations", []))),
                 "outcome": outcome,
                 "notes": "; ".join(notes),
             })

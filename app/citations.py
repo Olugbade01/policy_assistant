@@ -1,9 +1,16 @@
 """Verify and repair citations so every quote appears word for word in its source file.
 
-The grader's check ignores Markdown symbols (**, #, -) and extra whitespace, so we
-normalise the same way. A quote the model paraphrased slightly is replaced by the
-closest real line from the source; a quote attached to the wrong section is moved
-to the section that actually contains it; anything that cannot be matched is dropped.
+Each citation the model returns is matched to a real line (or sentence) of the policy
+text, and the quote we return is that source text, copied raw including its Markdown
+(e.g. "Domestic hotels: maximum **NGN 80,000 per night**."), only without a leading
+list marker. Returning raw source text means the quote survives any reasonable
+normalisation the grader applies, because the same normalisation hits both sides.
+
+Matching, in order:
+1. the model's quote is contained in a source line of the cited section, cited
+   document, or any document (this also corrects a wrong doc_id/section);
+2. otherwise the closest line of the cited document by similarity (fixes paraphrases);
+3. otherwise the citation is dropped.
 """
 import re
 from difflib import SequenceMatcher
@@ -12,56 +19,70 @@ from .documents import Chunk, Document
 
 FUZZY_THRESHOLD = 0.6
 
+_CHAR_MAP = str.maketrans({
+    "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-",
+    " ": " ", " ": " ", " ": " ", " ": " ",
+    "‘": "'", "’": "'", "“": '"', "”": '"',
+})
+
+
+def plain(text: str) -> str:
+    """Map typographic hyphens/spaces/quotes that LLMs emit to plain ASCII."""
+    return text.translate(_CHAR_MAP)
+
 
 def normalize(text: str) -> str:
-    text = re.sub(r"[*#\->`_]", " ", text)
-    text = text.replace("’", "'").replace("‘", "'")
-    text = re.sub(r"\s+", " ", text)
-    # Case is kept: the grader checks word for word, so a case change must go
-    # through fuzzy repair, which substitutes the exact source text.
-    return text.strip()
+    """Comparison form: drop Markdown symbols (**, #, -), collapse whitespace.
+
+    Case is kept on purpose: a case change goes through fuzzy repair instead, which
+    substitutes the exact source text.
+    """
+    text = re.sub(r"[*#\-]", "", plain(text))
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def clean_line(line: str) -> str:
-    """Strip list markers and bold markers so quotes read as plain text."""
-    line = re.sub(r"^\s*[-*]\s+", "", line)
-    return line.replace("**", "").strip()
+def _strip_marker(line: str) -> str:
+    return re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", line).strip()
 
 
-def _candidate_lines(chunk: Chunk) -> list[str]:
-    """Quotable units: each non-empty line, and each sentence within a line."""
+def _candidates(chunk: Chunk) -> list[str]:
+    """Quotable units in raw source form: each line, plus each sentence of a line."""
     out = []
     for line in chunk.text.splitlines():
-        line = clean_line(line)
+        line = _strip_marker(line)
         if not line:
             continue
         out.append(line)
-        sentences = re.split(r"(?<=[.!?])\s+", line)
+        sentences = [s for s in re.split(r"(?<=[.!?])\s+", line) if s]
         if len(sentences) > 1:
-            out.extend(s for s in sentences if s)
+            out.extend(sentences)
     return out
 
 
-def _find_exact(quote_n: str, chunks: list[Chunk]) -> Chunk | None:
+def _find_containing(quote_n: str, chunks: list[Chunk]) -> tuple[Chunk, str] | None:
+    """Shortest source unit whose normalised text contains the quote."""
+    best = None
     for chunk in chunks:
-        if quote_n and quote_n in normalize(chunk.text):
-            return chunk
-    return None
+        for cand in _candidates(chunk):
+            if quote_n in normalize(cand) and (best is None or len(cand) < len(best[1])):
+                best = (chunk, cand)
+    return best
 
 
 def _find_fuzzy(quote_n: str, chunks: list[Chunk]) -> tuple[Chunk, str] | None:
-    best: tuple[float, Chunk, str] | None = None
+    best = None
+    q = quote_n.lower()
     for chunk in chunks:
-        for line in _candidate_lines(chunk):
-            ratio = SequenceMatcher(None, quote_n.lower(), normalize(line).lower()).ratio()
+        for cand in _candidates(chunk):
+            ratio = SequenceMatcher(None, q, normalize(cand).lower()).ratio()
             if best is None or ratio > best[0]:
-                best = (ratio, chunk, line)
+                best = (ratio, chunk, cand)
     if best and best[0] >= FUZZY_THRESHOLD:
         return best[1], best[2]
     return None
 
 
-def verify_citations(raw_citations: list[dict], docs: dict[str, Document]) -> list[dict]:
+def verify_citations(raw_citations: list, docs: dict[str, Document]) -> list[dict]:
     all_chunks = [c for d in docs.values() for c in d.chunks]
     verified: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
@@ -70,9 +91,8 @@ def verify_citations(raw_citations: list[dict], docs: dict[str, Document]) -> li
         if not isinstance(cit, dict):
             continue
         doc_id = str(cit.get("doc_id", "")).strip().removesuffix(".md")
-        section = str(cit.get("section", "")).strip().rstrip(".").lstrip("§ ")
-        quote = clean_line(str(cit.get("quote", "")).strip().strip('"'))
-        quote_n = normalize(quote)
+        section = str(cit.get("section", "")).strip().lstrip("§ ").rstrip(".")
+        quote_n = normalize(_strip_marker(str(cit.get("quote", "")).strip().strip('"')))
         if not quote_n:
             continue
 
@@ -80,27 +100,23 @@ def verify_citations(raw_citations: list[dict], docs: dict[str, Document]) -> li
         doc_chunks = doc.chunks if doc else []
         same_section = [c for c in doc_chunks if c.section == section]
 
-        # 1) exact match, searching the cited section, then the cited doc, then everything
         match = None
         for pool in (same_section, doc_chunks, all_chunks):
-            chunk = _find_exact(quote_n, pool)
-            if chunk:
-                match = (chunk, quote)
+            match = _find_containing(quote_n, pool)
+            if match:
                 break
-        # 2) fuzzy repair, restricted to the cited doc (or section) to avoid drifting
         if match is None:
             for pool in (same_section, doc_chunks):
-                found = _find_fuzzy(quote_n, pool)
-                if found:
-                    match = found
+                match = _find_fuzzy(quote_n, pool)
+                if match:
                     break
         if match is None:
             continue
 
-        chunk, final_quote = match
-        key = (chunk.doc_id, chunk.section, normalize(final_quote))
+        chunk, quote = match
+        key = (chunk.doc_id, chunk.section, quote)
         if key in seen:
             continue
         seen.add(key)
-        verified.append({"doc_id": chunk.doc_id, "section": chunk.section, "quote": final_quote})
+        verified.append({"doc_id": chunk.doc_id, "section": chunk.section, "quote": quote})
     return verified
