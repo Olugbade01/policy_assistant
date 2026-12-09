@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import config
+from .models import AskRequest, AskResponse, ErrorResponse, HealthResponse
 from .rag import LLMError, PolicyAssistant
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -31,9 +32,28 @@ def error(status: int, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": message})
 
 
+def validation_message(exc: RequestValidationError) -> str:
+    """Turn Pydantic's error list into one short message for the contract's error body."""
+    for err in exc.errors():
+        kind, loc = err.get("type", ""), tuple(err.get("loc", ()))
+        if kind == "json_invalid":
+            return "Request body must be valid JSON."
+        if loc[-1:] != ("question",):
+            return "Request body must be a JSON object with a 'question' field."
+        if kind == "missing":
+            return "Field 'question' is required."
+        if kind == "string_type":
+            return "Field 'question' must be a string."
+        if kind == "string_too_long":
+            return "Field 'question' must be at most 1000 characters."
+        if kind in ("string_too_short", "value_error"):
+            return "Field 'question' must not be empty."
+    return "Invalid request."
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_handler(request: Request, exc: RequestValidationError):
-    return error(422, "Request body must be JSON with a 'question' string.")
+    return error(422, validation_message(exc))
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -47,29 +67,25 @@ async def unhandled_handler(request: Request, exc: Exception):
     return error(500, "Internal server error.")
 
 
-@app.get("/health")
+@app.get("/health", response_model=HealthResponse)
 async def health():
     return {"status": "ok"}
 
 
-@app.post("/ask")
-async def ask(request: Request):
+@app.post(
+    "/ask",
+    response_model=AskResponse,
+    summary="Ask a question about company policy",
+    description="Answers using only the policy documents, with word-for-word citations. "
+    "If the documents do not contain the answer, returns answered=false and no citations.",
+    responses={
+        422: {"model": ErrorResponse, "description": "question missing, empty, not a string, or too long"},
+        500: {"model": ErrorResponse, "description": "internal failure, e.g. the model provider is unavailable"},
+    },
+)
+async def ask(body: AskRequest):
     try:
-        body = await request.json()
-    except Exception:
-        return error(422, "Request body must be valid JSON.")
-    if not isinstance(body, dict) or "question" not in body:
-        return error(422, "Field 'question' is required.")
-    question = body["question"]
-    if not isinstance(question, str):
-        return error(422, "Field 'question' must be a string.")
-    if not question.strip():
-        return error(422, "Field 'question' must not be empty.")
-    if len(question) > 1000:
-        return error(422, "Field 'question' must be at most 1000 characters.")
-
-    try:
-        return await run_in_threadpool(state["assistant"].ask, question)
+        return await run_in_threadpool(state["assistant"].ask, body.question)
     except LLMError as exc:
         log.error("LLM failure: %s", exc)
         return error(500, "The language model provider is unavailable. Please try again.")
