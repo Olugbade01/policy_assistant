@@ -73,6 +73,14 @@ def grade(resp: dict, exp: dict, sources: dict[str, str]) -> tuple[str, list[str
     return "partially_correct", notes
 
 
+def format_citations(cits: list[dict]) -> str:
+    """One entry per citation: doc_id#section: "quote", joined with " | " (duplicates dropped)."""
+    if not cits:
+        return "(none)"
+    entries = dict.fromkeys(f'{c["doc_id"]}#{c["section"]}: "{c.get("quote", "")}"' for c in cits)
+    return " | ".join(entries)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://localhost:8000")
@@ -106,12 +114,12 @@ def main() -> int:
                 "question": q["question"],
                 "answered": str(resp.get("answered", False)).lower(),
                 "answer": resp.get("answer", ""),
-                "citations": ";".join(dict.fromkeys(
-                    f"{c['doc_id']}#{c['section']}" for c in resp.get("citations", []))),
+                "citations": format_citations(resp.get("citations", [])),
                 "outcome": outcome,
                 "notes": "; ".join(notes),
             })
-            print(f"[{q['id']:>2}] {outcome:<17} {rows[-1]['citations'] or '-'}")
+            cited = ";".join(dict.fromkeys(f"{c['doc_id']}#{c['section']}" for c in resp.get("citations", [])))
+            print(f"[{q['id']:>2}] {outcome:<17} {cited or '-'}")
 
     with open(args.out, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
